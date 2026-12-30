@@ -1,0 +1,43 @@
+# Secrets and environment files
+.env
+.env.*
+*.env
+*.key
+*.pem
+*.token_seed
+*.token_seed.lock
+
+# Reference competition kit, gold/solutions, and runtime jobs (never publish)
+extracted/
+work/kit/
+
+# Local virtual environments, caches, and temporary backups
+work/.venv/
+work/docker-config/
+work/backups/
+work/add_gui_sequence.py
+work/gui_prompt_fix.py
+.pytest_cache/
+**/__pycache__/
+*.py[cod]
+*$py.class
+
+# Generated screenshots, probe outputs, and local logs
+pdfpage-*.png
+work/reports/vision-113405/vision/
+work/reports/vision-113405/probe-policy/
+work/reports/vision-113405/probe-one-record/
+work/reports/vision-113405/model-probe/
+work/reports/vision-113405/model-probe2/
+work/reports/vision-113405/*.log
+work/reports/vision-113405/*.jsonl
+work/reports/vision-113405/tests*.txt
+
+# Agent / cloud local tool directories
+.agents/
+.aws/
+.codex/
+
+# Archives
+*.tar.gz
+*.zip

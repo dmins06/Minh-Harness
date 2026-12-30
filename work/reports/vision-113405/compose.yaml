@@ -1,0 +1,5 @@
+services:
+  main:
+    build:
+      context: /home/dmin/Agentix/work/kit/tasks/public/d1.duyet-phieu-chi-gui.s0104/environment
+    command: ["sleep", "infinity"]
