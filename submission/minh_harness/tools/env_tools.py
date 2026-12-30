@@ -105,15 +105,97 @@ try:
                 "size_bytes": len(raw),
             }, ensure_ascii=False))
         else:
-            raw = resp.read(250_000)
+            raw = resp.read(5_000_000)
             text = raw.decode("utf-8", errors="replace")
-            print(json.dumps({
+            out_payload = {
                 "ok": True,
                 "status_code": resp.status,
                 "final_url": resp.geturl(),
                 "headers": safe_headers,
                 "body": text,
-            }, ensure_ascii=False))
+            }
+            save_tables = req_cfg.get("save_tables_json")
+            if save_tables:
+                from html.parser import HTMLParser
+                import os
+
+                class _TableParser(HTMLParser):
+                    def __init__(self):
+                        super().__init__()
+                        self.tables = []
+                        self._in_table = False
+                        self._in_row = False
+                        self._in_cell = False
+                        self._cell_is_th = False
+                        self._cur_table = None
+                        self._cur_row = []
+                        self._cur_links = []
+                        self._cur_text = []
+                        self._row_has_th = False
+
+                    def handle_starttag(self, tag, attrs):
+                        t = tag.lower()
+                        ad = dict(attrs)
+                        if t == "table":
+                            self._in_table = True
+                            self._cur_table = {"headers": [], "rows": [], "links": []}
+                        elif self._in_table and t == "tr":
+                            self._in_row = True
+                            self._cur_row = []
+                            self._cur_links = []
+                            self._row_has_th = False
+                        elif self._in_row and t in ("td", "th"):
+                            self._in_cell = True
+                            self._cell_is_th = (t == "th")
+                            if self._cell_is_th:
+                                self._row_has_th = True
+                            self._cur_text = []
+                        elif self._in_cell and t == "a" and ad.get("href"):
+                            self._cur_links.append(ad["href"])
+                        elif self._in_cell and t == "input" and ad.get("value") is not None and ad.get("type") != "hidden":
+                            self._cur_text.append(str(ad["value"]))
+
+                    def handle_data(self, data):
+                        if self._in_cell:
+                            self._cur_text.append(data)
+
+                    def handle_endtag(self, tag):
+                        t = tag.lower()
+                        if t in ("td", "th") and self._in_cell:
+                            self._cur_row.append(" ".join("".join(self._cur_text).split()))
+                            self._in_cell = False
+                        elif t == "tr" and self._in_row:
+                            if self._cur_row and self._cur_table is not None:
+                                if self._row_has_th and not self._cur_table["headers"] and not self._cur_table["rows"]:
+                                    self._cur_table["headers"] = self._cur_row
+                                else:
+                                    self._cur_table["rows"].append(self._cur_row)
+                                    self._cur_table["links"].append(self._cur_links)
+                            self._in_row = False
+                        elif t == "table" and self._in_table:
+                            if self._cur_table is not None:
+                                self._cur_table["row_count"] = len(self._cur_table["rows"])
+                                self.tables.append(self._cur_table)
+                            self._in_table = False
+                            self._cur_table = None
+
+                tp = _TableParser()
+                tp.feed(text)
+                parent = os.path.dirname(save_tables)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                with open(save_tables, "w", encoding="utf-8") as tf:
+                    json.dump(tp.tables, tf, ensure_ascii=False)
+                out_payload["tables_saved_to"] = save_tables
+                out_payload["tables_summary"] = [
+                    {
+                        "headers": tb["headers"],
+                        "row_count": tb["row_count"],
+                        "sample_rows": tb["rows"][:3],
+                    }
+                    for tb in tp.tables
+                ]
+            print(json.dumps(out_payload, ensure_ascii=False))
 except urllib.error.HTTPError as err:
     raw = err.read(250_000) if err.fp else b""
     text = raw.decode("utf-8", errors="replace")
@@ -276,10 +358,62 @@ _BASE_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     },
                     "max_cols": {
                         "type": "integer",
-                        "description": "Maximum columns per sheet to inspect (default 30).",
+                        "description": "Maximum columns per sheet to inspect (default 60).",
+                    },
+                    "export_json_path": {
+                        "type": "string",
+                        "description": (
+                            "Optional path inside the task container (e.g. '/tmp/workbook.json') "
+                            "to save all sheets' rows and cell values as UTF-8 JSON so Python "
+                            "scripts in run_command can load it directly without manual retyping."
+                        ),
                     },
                 },
                 "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "write_xlsx",
+            "description": (
+                "Create a new Excel (.xlsx) workbook offline using harness openpyxl and upload "
+                "it to target_path inside the task container (task containers often do NOT have "
+                "openpyxl/pandas installed). Preserves exact numeric int/float types. Pass either "
+                "`from_json_path` (recommended for computed tables, e.g. '/tmp/out.json' written "
+                "by a Python script) or `sheets` directly."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target_path": {
+                        "type": "string",
+                        "description": "Absolute POSIX path for the new .xlsx file, e.g. '/app/output/bang_luong.xlsx'.",
+                    },
+                    "from_json_path": {
+                        "type": "string",
+                        "description": (
+                            "Optional POSIX path to a JSON file in the task container (e.g. '/tmp/out.json'). "
+                            "Accepts: {'sheets': [{'name': 'Sheet1', 'headers': [...], 'rows': [[...]]}]}, "
+                            "a 2D array [[header...], [row...]], an array of row objects [{'col': val}, ...], "
+                            "or {'SheetName': [[row...]]}."
+                        ),
+                    },
+                    "sheets": {
+                        "type": "array",
+                        "description": "Optional inline list of sheets: [{'name': 'Sheet1', 'headers': [...], 'rows': [[...]]}].",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string"},
+                                "headers": {"type": "array", "items": {}},
+                                "rows": {"type": "array", "items": {"type": "array", "items": {}}},
+                            },
+                        },
+                    },
+                },
+                "required": ["target_path"],
             },
         },
     },
@@ -417,6 +551,15 @@ _BASE_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                         "description": (
                             "Optional absolute POSIX path inside the task container (e.g. '/tmp/attachment.pdf') "
                             "to save binary response bodies such as PDF/image/XLSX web or email attachments."
+                        ),
+                    },
+                    "save_tables_json": {
+                        "type": "string",
+                        "description": (
+                            "Optional POSIX path (e.g. '/tmp/orders_tables.json') to parse and save ALL HTML "
+                            "<table> rows and links from the full response (even >500KB pages) as UTF-8 JSON "
+                            "[{'headers': [...], 'row_count': N, 'rows': [[...]], 'links': [[...]]}] so Python "
+                            "scripts can json.load it directly without writing fragile HTML regexes."
                         ),
                     },
                     "timeout_sec": {
@@ -587,7 +730,14 @@ class TaskEnvironmentTools:
                     path=str(arguments["path"]),
                     sheet_name=arguments.get("sheet_name"),
                     max_rows=int(arguments.get("max_rows") or 200),
-                    max_cols=int(arguments.get("max_cols") or 30),
+                    max_cols=int(arguments.get("max_cols") or 60),
+                    export_json_path=arguments.get("export_json_path"),
+                )
+            if tool_name == "write_xlsx":
+                return await self.write_xlsx(
+                    target_path=str(arguments["target_path"]),
+                    from_json_path=arguments.get("from_json_path"),
+                    sheets=arguments.get("sheets"),
                 )
             if tool_name == "update_xlsx_cells":
                 return await self.update_xlsx_cells(
@@ -620,6 +770,7 @@ class TaskEnvironmentTools:
                     json_body=arguments.get("json_body"),
                     headers=arguments.get("headers"),
                     save_to=arguments.get("save_to"),
+                    save_tables_json=arguments.get("save_tables_json"),
                     timeout_sec=req_timeout,
                 )
             if tool_name == "run_command":
@@ -771,9 +922,18 @@ class TaskEnvironmentTools:
         path: str,
         sheet_name: str | None = None,
         max_rows: int = 200,
-        max_cols: int = 30,
+        max_cols: int = 60,
+        export_json_path: str | None = None,
     ) -> dict[str, Any]:
         target = _validate_task_path(path)
+        export_target: str | None = None
+        if export_json_path:
+            export_target = _validate_task_path(str(export_json_path))
+            if export_target.startswith("/app/files/") or export_target.startswith("/app/du_lieu_cu/"):
+                return {
+                    "ok": False,
+                    "error": f"export_json_path must not write into protected input directories: {export_target}",
+                }
         with tempfile.TemporaryDirectory(prefix="minh_xlsx_") as tmpdir:
             local = Path(tmpdir) / "workbook.xlsx"
             await self.environment.download_file(target, local)
@@ -784,6 +944,7 @@ class TaskEnvironmentTools:
                     [sheet_name] if sheet_name else list(wb.sheetnames)
                 )
                 sheet_summaries: dict[str, Any] = {}
+                export_sheets: dict[str, Any] = {}
                 for name in sheets_to_read:
                     if name not in wb.sheetnames:
                         return {
@@ -812,15 +973,179 @@ class TaskEnvironmentTools:
                         "max_column": ws.max_column,
                         "non_empty_cells": cells,
                     }
-                return {
+                    if export_target:
+                        exp_r = min(ws.max_row or 0, 10000)
+                        exp_c = min(ws.max_column or 0, 200)
+                        full_rows: list[list[Any]] = []
+                        full_cells: dict[str, Any] = {}
+                        for r in range(1, exp_r + 1):
+                            row_vals: list[Any] = []
+                            for c in range(1, exp_c + 1):
+                                raw_v = ws.cell(row=r, column=c).value
+                                eval_v = ws_val.cell(row=r, column=c).value
+                                v = eval_v if (isinstance(raw_v, str) and raw_v.startswith("=") and eval_v is not None) else raw_v
+                                if hasattr(v, "isoformat"):
+                                    v = v.isoformat()
+                                row_vals.append(v)
+                                if v is not None:
+                                    full_cells[ws.cell(row=r, column=c).coordinate] = v
+                            full_rows.append(row_vals)
+                        export_sheets[name] = {
+                            "dimensions": ws.dimensions,
+                            "max_row": ws.max_row,
+                            "max_column": ws.max_column,
+                            "rows": full_rows,
+                            "cells": full_cells,
+                        }
+                if export_target:
+                    exp_parent = posixpath.dirname(export_target)
+                    if exp_parent and exp_parent != "/":
+                        await self.environment.exec(
+                            f"mkdir -p {shlex.quote(exp_parent)}", timeout_sec=15
+                        )
+                    local_json = Path(tmpdir) / "export.json"
+                    local_json.write_text(
+                        json.dumps(
+                            {"path": target, "sheet_names": list(wb.sheetnames), "sheets": export_sheets},
+                            ensure_ascii=False,
+                            default=str,
+                        ),
+                        encoding="utf-8",
+                    )
+                    await self.environment.upload_file(local_json, export_target)
+                res_obj: dict[str, Any] = {
                     "ok": True,
                     "path": target,
                     "sheet_names": list(wb.sheetnames),
                     "sheets": sheet_summaries,
                 }
+                if export_target:
+                    res_obj["exported_json_path"] = export_target
+                return res_obj
             finally:
                 wb.close()
                 wb_values.close()
+
+    @staticmethod
+    def _normalize_xlsx_sheets_spec(raw: Any) -> list[dict[str, Any]]:
+        """Normalize flexible JSON/inline sheet specifications into [{name, rows}]."""
+        def _rows_from_seq(seq: list[Any]) -> list[list[Any]]:
+            if not seq:
+                return []
+            if isinstance(seq[0], dict):
+                headers = list(seq[0].keys())
+                for item in seq[1:]:
+                    if isinstance(item, dict):
+                        for k in item.keys():
+                            if k not in headers:
+                                headers.append(k)
+                out = [headers]
+                for item in seq:
+                    if isinstance(item, dict):
+                        out.append([item.get(h) for h in headers])
+                return out
+            if isinstance(seq[0], (list, tuple)):
+                return [list(r) for r in seq]
+            return [[x] for x in seq]
+
+        if isinstance(raw, dict):
+            if isinstance(raw.get("sheets"), list):
+                raw = raw["sheets"]
+            elif "rows" in raw:
+                raw = [raw]
+            else:
+                specs = []
+                for sname, srows in raw.items():
+                    if isinstance(srows, list):
+                        specs.append({"name": str(sname), "rows": _rows_from_seq(srows)})
+                    elif isinstance(srows, dict) and isinstance(srows.get("rows"), list):
+                        rlist = _rows_from_seq(srows["rows"])
+                        if isinstance(srows.get("headers"), list):
+                            rlist = [list(srows["headers"]), *rlist]
+                        specs.append({"name": str(sname), "rows": rlist})
+                if specs:
+                    return specs
+                raise ValueError("Unsupported JSON object shape for write_xlsx.")
+
+        if isinstance(raw, list):
+            if raw and isinstance(raw[0], dict) and ("rows" in raw[0] or "headers" in raw[0]):
+                specs = []
+                for idx, item in enumerate(raw, start=1):
+                    rlist = _rows_from_seq(list(item.get("rows") or []))
+                    if isinstance(item.get("headers"), list):
+                        rlist = [list(item["headers"]), *rlist]
+                    specs.append({"name": str(item.get("name") or f"Sheet{idx}"), "rows": rlist})
+                return specs
+            return [{"name": "Sheet1", "rows": _rows_from_seq(raw)}]
+
+        raise ValueError("write_xlsx requires `sheets` list or valid `from_json_path` data.")
+
+    async def write_xlsx(
+        self,
+        target_path: str,
+        from_json_path: str | None = None,
+        sheets: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        dst = _validate_task_path(target_path)
+        if not from_json_path and sheets is None:
+            return {
+                "ok": False,
+                "error": "write_xlsx requires either `from_json_path` or `sheets`.",
+            }
+        with tempfile.TemporaryDirectory(prefix="minh_xlsx_new_") as tmpdir:
+            raw_spec: Any = sheets
+            if from_json_path:
+                src_json = _validate_task_path(str(from_json_path))
+                local_json = Path(tmpdir) / "input.json"
+                await self.environment.download_file(src_json, local_json)
+                raw_spec = json.loads(local_json.read_text(encoding="utf-8"))
+
+            norm_sheets = self._normalize_xlsx_sheets_spec(raw_spec)
+            if not norm_sheets:
+                return {"ok": False, "error": "No sheets provided to write_xlsx."}
+
+            wb = openpyxl.Workbook()
+            total_rows = 0
+            try:
+                for idx, sspec in enumerate(norm_sheets):
+                    title = str(sspec.get("name") or f"Sheet{idx + 1}")[:31]
+                    if idx == 0:
+                        ws = wb.active
+                        ws.title = title
+                    else:
+                        ws = wb.create_sheet(title=title)
+                    for row in sspec.get("rows") or []:
+                        clean_row: list[Any] = []
+                        for val in row:
+                            if isinstance(val, (dict, list)):
+                                clean_row.append(json.dumps(val, ensure_ascii=False))
+                            else:
+                                clean_row.append(val)
+                        ws.append(clean_row)
+                        total_rows += 1
+                local_dst = Path(tmpdir) / "created.xlsx"
+                wb.save(local_dst)
+            finally:
+                wb.close()
+
+            parent = posixpath.dirname(dst)
+            if parent and parent != "/":
+                mk = await self.environment.exec(
+                    f"mkdir -p {shlex.quote(parent)}", timeout_sec=15
+                )
+                if mk.return_code != 0:
+                    return {
+                        "ok": False,
+                        "error": f"Failed to create directory {parent}: {mk.stderr or mk.stdout}",
+                    }
+            await self.environment.upload_file(local_dst, dst)
+
+        return {
+            "ok": True,
+            "target_path": dst,
+            "sheet_names": [str(s.get("name") or f"Sheet{i+1}")[:31] for i, s in enumerate(norm_sheets)],
+            "rows_written": total_rows,
+        }
 
     async def update_xlsx_cells(
         self,
@@ -938,6 +1263,12 @@ class TaskEnvironmentTools:
             "total_pages": total_pages,
             "pages_read": selected,
             "text_by_page": page_texts,
+            "policy_audit_reminder": (
+                "Verify EVERY sentence of EVERY article in this PDF before writing final outputs — "
+                "including cross-period cutoff/carryover clauses (e.g. late refunds from earlier periods "
+                "created after their close date that roll into the creation month), excluded statuses/tiers, "
+                "promotional zero-price items, tie-breakers, and exact rounding rules."
+            ),
         }
         if attachments:
             result["rendered_image_pages"] = rendered_pages
@@ -978,6 +1309,7 @@ class TaskEnvironmentTools:
         json_body: dict[str, Any] | None = None,
         headers: dict[str, str] | None = None,
         save_to: str | None = None,
+        save_tables_json: str | None = None,
         timeout_sec: int = 30,
     ) -> dict[str, Any]:
         cleaned_url = url.strip()
@@ -994,6 +1326,15 @@ class TaskEnvironmentTools:
         if save_to and str(save_to).strip():
             safe_save_to = _validate_task_path(str(save_to))
 
+        safe_save_tables = None
+        if save_tables_json and str(save_tables_json).strip():
+            safe_save_tables = _validate_task_path(str(save_tables_json))
+            if safe_save_tables.startswith("/app/files/") or safe_save_tables.startswith("/app/du_lieu_cu/"):
+                return {
+                    "ok": False,
+                    "error": f"save_tables_json must not write into protected input directories: {safe_save_tables}",
+                }
+
         req_cfg = {
             "url": cleaned_url,
             "method": upper_method,
@@ -1003,6 +1344,7 @@ class TaskEnvironmentTools:
             "json_body": json_body,
             "headers": headers,
             "save_to": safe_save_to,
+            "save_tables_json": safe_save_tables,
             "timeout_sec": bounded_timeout,
         }
         payload_b64 = base64.b64encode(
@@ -1032,7 +1374,12 @@ class TaskEnvironmentTools:
             }
 
         if isinstance(parsed.get("body"), str):
-            parsed["body"] = _truncate(_strip_html_noise(parsed["body"]), MAX_OUTPUT_CHARS - 2000)
+            has_extracted_tables = bool(
+                parsed.get("tables_saved_to")
+                and any(t.get("row_count", 0) > 0 for t in (parsed.get("tables_summary") or []))
+            )
+            body_cap = 2000 if has_extracted_tables else (MAX_OUTPUT_CHARS - 2000)
+            parsed["body"] = _truncate(_strip_html_noise(parsed["body"]), body_cap)
 
         if not parsed.get("ok") and upper_method in _MUTATING_HTTP_METHODS:
             parsed["idempotency_warning"] = (

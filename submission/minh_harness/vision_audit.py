@@ -5,6 +5,7 @@ import base64
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 from time import time
 from typing import Any
@@ -13,10 +14,12 @@ from PIL import Image
 
 
 class VisionAudit:
-    def __init__(self, directory: Path, max_images: int = 80) -> None:
+    def __init__(self, directory: Path, max_images: int | None = None) -> None:
         self.directory = directory / 'vision'
         self.directory.mkdir(parents=True, exist_ok=True)
-        self.max_images = max_images
+        if max_images is None:
+            max_images = int(os.environ.get('MINH_HARNESS_VISION_MAX_IMAGES', '3'))
+        self.max_images = max(0, int(max_images))
         self.step = 0
         self.request_index = 0
         self.sources: dict[str, dict[str, Any]] = {}

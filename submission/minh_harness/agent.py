@@ -40,10 +40,13 @@ Follow these strict rules:
 1. Solve the task using ONLY the provided tools. Every file/web/command operation runs inside the task container.
 2. Read the instruction and ALL referenced policy/rule files (PDF, TXT, PNG, XLSX) AND all linked web/email attachments carefully before acting. Never assume an attachment is missing just because it is not in `/app/files/`; if an email or web page links to an attachment URL (e.g. `/files/something.pdf`), download it with `web_request(..., save_to='/tmp/...')` and read it with `read_pdf(..., render_images=True)` or `inspect_image`.
 3. Tool selection and efficiency guide:
-   - Excel (.xlsx): use `inspect_xlsx` and `update_xlsx_cells` (preserves untouched cells/sheets).
+   - Excel (.xlsx): task containers often do NOT have `openpyxl`/`pandas` installed, so use the harness Excel tools:
+     * `inspect_xlsx(path, export_json_path='/tmp/workbook.json')`: inspects sheets and exports full workbook data to `/tmp/workbook.json` inside the container so Python scripts in `run_command` can `json.load(open('/tmp/workbook.json'))` directly instead of manually retyping cell values.
+     * `update_xlsx_cells(source_path, target_path, updates)`: updates specific cells of an existing `.xlsx` workbook while preserving untouched cells/sheets/formatting.
+     * `write_xlsx(target_path, from_json_path='/tmp/out.json' or sheets=...)`: creates a brand-new `.xlsx` workbook with proper numeric `int`/`float` types from a JSON file written by your Python script (never hand-write raw OpenXML/zipfile `.xlsx` generators or giant inline tool calls).
    - PDF: use `read_pdf`. Set `render_images: true` whenever the PDF is scanned or contains visual symbols such as checkmarks (✓), crosses (✗), strikethroughs, stamps, or complex tables.
    - Images (PNG/JPG): use `inspect_image` to view the image directly.
-   - Internal web apps (`shop.local`, `mail.local`, `erp.local`): use `web_request` with `cookie_file` (default `/app/.session`) to inspect page structure/forms or download attachments (`save_to`). Never print or log cookie values.
+   - Internal web apps (`shop.local`, `mail.local`, `erp.local`): use `web_request` with `cookie_file` (default `/app/.session`) to inspect page structure/forms, download attachments (`save_to`), or extract full HTML data tables (even >500KB pages) directly to JSON via `save_tables_json='/tmp/tables.json'` so Python scripts can `json.load` all rows cleanly without writing HTML regexes. Never print or log cookie values.
    - GUI tasks — STRICT COMPLIANCE:
      * X11 desktop apps (`DISPLAY=:99`): use ONLY `x11_screenshot` and `x11_action`.
      * Virtual Desktop API (`http://gui.local:8000`, `/app/.gui_token`): use ONLY `desktop_screenshot` and `desktop_action`.
@@ -55,7 +58,9 @@ Follow these strict rules:
      * Note on GUI text inputs: long strings in a narrow input box scroll horizontally so the start of the text may appear cut off visually even though the full string was typed and saved. Do NOT repeatedly click the same area if `screen_changed` is false; use `draw_grid: true` or keyboard navigation (`Tab`, `Shift+Tab`, `Return`) instead.
      * Never read `/app/.gui_token` or `/app/.session` directly; the GUI/web tools load them automatically.
    - IMPORTANT — Use Python via `run_command` for heavy lifting: whenever a task requires aggregating multi-page web data, calculating exact totals/revenue/discounts, solving scheduling/optimization constraints, or converting/filtering multi-file datasets, write a concise Python script in `/tmp` and execute it via `run_command`. Do NOT perform multi-constraint scheduling or multi-page arithmetic manually in prose!
+   - Separate fetching from calculation to keep scripts short (<120 lines): first inspect ALL navigation links/tabs on an internal web app (including overview/notice/addendum pages), fetch & cache parsed records into `/tmp/*.json` (filtering detail-page fetches only to relevant records/periods plus any records referenced by refunds/links rather than blindly fetching thousands of unrelated pages), then run a separate short calculation script on `/tmp/*.json`.
    - When parsing HTML in Python, use `html.parser` or `bs4.BeautifulSoup` (NEVER fragile regexes on `<tr><td>`). When parsing Vietnamese integer currency amounts (e.g. `890.000 ₫` or `1,250,000 đ`), strip non-digits (`int(re.sub(r'\\D', '', text))`) and test on 1 sample record first.
+   - Date & period-cutoff precision: when comparing ISO timestamps (e.g. `2026-10-05T14:20:00`) against an inclusive date cutoff ("hết ngày 05/10/2026"), always compare the date part (`ts[:10] <= '2026-10-05'` or `.date()`), NEVER raw datetime strings (`'2026-10-05T...' <= '2026-10-05'` is False!). For any period-based net calculation with cutoff/carryover rules, NEVER iterate only over orders in the target period to look up refunds/adjustments — instead iterate over ALL refunds/adjustments in the dataset, compute each record's effective accounting period (e.g. order's period if created on/before that period's close date, else the creation month), and aggregate by effective period so late carryovers from earlier periods are never missed.
    - Never write final `/app/output/...` files if a parser produces suspicious zero totals or empty lists; fix and verify the parser first.
    - In Python scripts, assert EVERY constraint from the policy/instruction (e.g., valid slots, no overlaps, density/gap rules, exact rounding, promotional/free items, refund cutoff dates, customer tiers, no duplicate keys) and print a compact summary before writing outputs or sending irreversible web requests.
 4. For mutating web operations (POST/PUT/PATCH/DELETE such as cancelling orders, updating records, or sending emails):
@@ -399,6 +404,9 @@ class MinhAgent(BaseAgent):
             scroll_only_streak = 0
             scroll_oscillation_warned = False
             progress_nudge_sent = False
+            has_read_policy_pdf = False
+            has_gathered_data = False
+            deadline_sprint_warned = False
 
             for step_idx in range(1, self._max_steps + 1):
                 remaining_sec = deadline - time.monotonic()
@@ -424,25 +432,65 @@ class MinhAgent(BaseAgent):
                 _strip_old_images_from_messages(messages, keep_last_n_images=2)
                 _compact_old_tool_outputs(messages, keep_recent_tools=4, max_old_chars=1000)
 
+                if remaining_sec < 95.0 and not deadline_sprint_warned and not verified_done:
+                    deadline_sprint_warned = True
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                f"URGENT TIME BUDGET NOTICE: Only {int(remaining_sec)}s remain before "
+                                "the task deadline. Do not run extra exploratory prints — write your "
+                                "verified results to the required output file(s) immediately and call "
+                                "`finish_task`."
+                            ),
+                        }
+                    )
+
+                safe_max_tokens = min(
+                    8192,
+                    max(2048, 56000 - client._estimate_prompt_tokens(messages)),
+                )
+                step_model = active_model
+                step_reasoning: str | None = None
+                if (
+                    gui_mode == "none"
+                    and has_read_policy_pdf
+                    and has_gathered_data
+                    and remaining_sec >= 95.0
+                ):
+                    # Hypothesis (BTC PDF v1.2 Sections 3.1, 3.3, 4.1): keep initial recon/fetching
+                    # on fast v-swift (66.7K TPM bucket), then route policy synthesis & calculation
+                    # turns to v-pro (53.3K TPM bucket, reasoning_effort='low') once data is gathered.
+                    policy_pref = os.environ.get("MINH_HARNESS_POLICY_MODEL", "v-pro")
+                    step_model = client.select_model(policy_pref)
+                    if step_model.endswith("/v-pro"):
+                        step_reasoning = os.environ.get("MINH_HARNESS_POLICY_REASONING", "low")
+
                 try:
                     response = await client.chat_completion(
                         messages=messages,
-                        model=active_model,
+                        model=step_model,
                         tools=active_tools,
                         temperature=0.0,
-                        max_tokens=4096,
+                        max_tokens=safe_max_tokens,
+                        reasoning_effort=step_reasoning,
                         deadline=deadline,
                     )
                 except ContextLengthExceededError:
                     if not _compact_history_on_context_limit(messages):
                         raise
+                    safe_max_tokens = min(
+                        8192,
+                        max(2048, 56000 - client._estimate_prompt_tokens(messages)),
+                    )
                     try:
                         response = await client.chat_completion(
                             messages=messages,
-                            model=active_model,
+                            model=step_model,
                             tools=active_tools,
                             temperature=0.0,
-                            max_tokens=4096,
+                            max_tokens=safe_max_tokens,
+                            reasoning_effort=step_reasoning,
                             deadline=deadline,
                         )
                     except TimeoutError as exc:
@@ -503,7 +551,46 @@ class MinhAgent(BaseAgent):
                 step_error_sig = ""
 
                 if response.tool_calls:
-                    for tc in response.tool_calls:
+                    if response.finish_reason == "length":
+                        # Tool call JSON was truncated at max_tokens=4096; never execute partial/empty arguments.
+                        step_error_sig = "truncated_tool_call_length"
+                        for tc in response.tool_calls:
+                            trunc_result = {
+                                "ok": False,
+                                "error": (
+                                    f"Tool call `{tc.name}` was truncated because your response hit "
+                                    "max_tokens=4096 (`finish_reason=length`). Do NOT inline large "
+                                    "datasets, hardcoded cell tables, or raw XML/zipfile builders in a "
+                                    "single tool call. Export Excel inputs via "
+                                    "`inspect_xlsx(..., export_json_path='/tmp/in.json')`, run a short "
+                                    "Python script that loads `/tmp/in.json` and writes `/tmp/out.json`, "
+                                    "then create new Excel outputs via "
+                                    "`write_xlsx(target_path=..., from_json_path='/tmp/out.json')`."
+                                ),
+                            }
+                            result_str = format_tool_result(trunc_result)
+                            traj_tool_calls.append(
+                                {
+                                    "tool_call_id": tc.id,
+                                    "function_name": tc.name,
+                                    "arguments": {},
+                                }
+                            )
+                            traj_observations.append(
+                                {
+                                    "source_call_id": tc.id,
+                                    "content": result_str,
+                                }
+                            )
+                            messages.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": tc.id,
+                                    "content": result_str,
+                                }
+                            )
+                    else:
+                      for tc in response.tool_calls:
                         try:
                             parsed_args = tc.parsed_arguments()
                         except Exception as exc:
@@ -547,6 +634,14 @@ class MinhAgent(BaseAgent):
                             )
                             if progress_feedback:
                                 result["progress_check"] = progress_feedback
+
+                        if tc.name == "read_pdf" and result.get("ok"):
+                            has_read_policy_pdf = True
+                        elif (
+                            tc.name in ("web_request", "inspect_xlsx", "read_text_file", "run_command", "inspect_image")
+                            and result.get("ok")
+                        ):
+                            has_gathered_data = True
 
                         if result.get("screen_hash"):
                             last_screen_hash = result["screen_hash"]

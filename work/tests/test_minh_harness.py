@@ -1117,7 +1117,7 @@ async def test_gui_compliance_blocks_credentials_and_non_gui_tools(tmp_path: Pat
     assert _detect_gui_mode("Edit /app/files/data.xlsx") == "none"
 
     desk_names = {t["function"]["name"] for t in get_tool_definitions_for_mode("desktop")}
-    assert desk_names == {"desktop_screenshot", "desktop_action", "write_text_file", "read_text_file", "finish_task"}
+    assert desk_names == {"desktop_screenshot", "desktop_action", "desktop_sequence", "write_text_file", "read_text_file", "finish_task"}
     x11_names = {t["function"]["name"] for t in get_tool_definitions_for_mode("x11")}
     assert x11_names == {"x11_screenshot", "x11_action", "write_text_file", "read_text_file", "finish_task"}
 
@@ -1692,3 +1692,384 @@ def test_three_domain_gui_state_separation_and_readiness() -> None:
     assert r_bad.policy_complete is False
     assert r_bad.ready_to_finish is False
     assert "PC-101" in r_bad.unconfirmed_records
+
+
+@pytest.mark.asyncio
+async def test_inspect_xlsx_export_json_and_write_xlsx_numeric_preservation(tmp_path: Path) -> None:
+    import openpyxl
+    from minh_harness.tools.env_tools import TaskEnvironmentTools
+
+    env = LocalFakeEnvironment(tmp_path / "task_fs")
+    src_dir = env.root_dir / "app" / "files"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    wb_in = openpyxl.Workbook()
+    ws_in = wb_in.active
+    ws_in.title = "Chấm công"
+    ws_in.append(["Mã NV", "Công"])
+    ws_in.append(["NV301", 22])
+    wb_in.save(src_dir / "cham_cong.xlsx")
+    wb_in.close()
+
+    tools = TaskEnvironmentTools(env)
+
+    # Guard: cannot export JSON into protected /app/files/
+    bad_exp = await tools.execute(
+        "inspect_xlsx",
+        {"path": "/app/files/cham_cong.xlsx", "export_json_path": "/app/files/dump.json"},
+    )
+    assert bad_exp["ok"] is False
+
+    # Valid export to /tmp/in.json
+    exp_res = await tools.execute(
+        "inspect_xlsx",
+        {"path": "/app/files/cham_cong.xlsx", "export_json_path": "/tmp/in.json"},
+    )
+    assert exp_res["ok"] is True
+    assert exp_res["exported_json_path"] == "/tmp/in.json"
+    exported = json.loads((env.root_dir / "tmp" / "in.json").read_text(encoding="utf-8"))
+    assert exported["sheets"]["Chấm công"]["rows"][1] == ["NV301", 22]
+
+    # Write computed output JSON and convert to new .xlsx via write_xlsx
+    (env.root_dir / "tmp").mkdir(parents=True, exist_ok=True)
+    (env.root_dir / "tmp" / "out.json").write_text(
+        json.dumps(
+            [
+                {
+                    "Mã NV": "NV301",
+                    "Lương theo công": 15000000,
+                    "Làm thêm": 1200000,
+                    "Phụ cấp": 500000,
+                    "Khấu trừ": 0,
+                    "Thực lĩnh": 16700000,
+                }
+            ],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    wr_res = await tools.execute(
+        "write_xlsx",
+        {"target_path": "/app/output/bang_luong.xlsx", "from_json_path": "/tmp/out.json"},
+    )
+    assert wr_res["ok"] is True
+    assert wr_res["rows_written"] == 2
+
+    wb_out = openpyxl.load_workbook(env.root_dir / "app" / "output" / "bang_luong.xlsx")
+    ws_out = wb_out.active
+    assert ws_out["A1"].value == "Mã NV"
+    assert ws_out["F1"].value == "Thực lĩnh"
+    assert ws_out["A2"].value == "NV301"
+    assert ws_out["F2"].value == 16700000
+    assert isinstance(ws_out["F2"].value, int)
+    wb_out.close()
+
+
+@pytest.mark.asyncio
+async def test_truncated_tool_call_on_finish_reason_length_is_blocked_and_steered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("VNPTAI_API_KEY", "test-only-key")
+    monkeypatch.setenv("VNPTAI_MODELS", "vnptai-hackathon-2026/v-swift")
+    env = LocalFakeEnvironment(tmp_path / "task_fs")
+    (env.root_dir / "app" / "output").mkdir(parents=True, exist_ok=True)
+
+    turn = {"n": 0}
+    saw_trunc_feedback = {"flag": False}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        turn["n"] += 1
+        body = json.loads(request.content.decode("utf-8"))
+        for m in body["messages"]:
+            if m.get("role") == "tool" and "finish_reason=length" in str(m.get("content", "")):
+                saw_trunc_feedback["flag"] = True
+
+        if turn["n"] == 1:
+            # Reproduce exact d2.bang-cong-luong.s0100 S10 gateway behavior:
+            # finish_reason="length" with truncated/empty arguments on run_command
+            return httpx.Response(
+                200,
+                json={
+                    "id": "resp-trunc-tc-1",
+                    "model": body["model"],
+                    "choices": [
+                        {
+                            "index": 0,
+                            "finish_reason": "length",
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "tc_trunc_1",
+                                        "type": "function",
+                                        "function": {"name": "run_command", "arguments": "{}"},
+                                    }
+                                ],
+                            },
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 4096},
+                },
+            )
+        if turn["n"] == 2:
+            return httpx.Response(
+                200,
+                json={
+                    "id": "resp-write-2",
+                    "model": body["model"],
+                    "choices": [
+                        {
+                            "index": 0,
+                            "finish_reason": "tool_calls",
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "tc_write_2",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "write_xlsx",
+                                            "arguments": json.dumps(
+                                                {
+                                                    "target_path": "/app/output/bang_luong.xlsx",
+                                                    "sheets": [
+                                                        {
+                                                            "name": "Sheet1",
+                                                            "headers": ["Mã NV", "Thực lĩnh"],
+                                                            "rows": [["NV301", 16700000]],
+                                                        }
+                                                    ],
+                                                }
+                                            ),
+                                        },
+                                    }
+                                ],
+                            },
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 120, "completion_tokens": 60},
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "id": "resp-fin-3",
+                "model": body["model"],
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "tc_fin_3",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "finish_task",
+                                        "arguments": json.dumps(
+                                            {
+                                                "summary": "Done",
+                                                "output_paths": ["/app/output/bang_luong.xlsx"],
+                                            }
+                                        ),
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 140, "completion_tokens": 30},
+            },
+        )
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        "minh_harness.models.httpx.AsyncClient",
+        lambda *a, **kw: real_client(*a, transport=httpx.MockTransport(handler), **kw),
+    )
+
+    agent = MinhAgent(
+        logs_dir=tmp_path / "logs",
+        model_name="openai/vnptai-hackathon-2026/v-swift",
+        base_url="https://gw.example.invalid/v1",
+        model_api_key_name="VNPTAI_API_KEY",
+        model_api_format="openai_chat_completions",
+    )
+    ctx = AgentContext()
+    await agent.setup(env)
+    await agent.run("Create /app/output/bang_luong.xlsx", env, ctx)
+
+    assert saw_trunc_feedback["flag"] is True
+    assert ctx.metadata["termination_status"] == "completed"
+    assert (env.root_dir / "app" / "output" / "bang_luong.xlsx").exists()
+
+
+@pytest.mark.asyncio
+async def test_web_request_save_tables_json_parses_large_html_tables(tmp_path: Path) -> None:
+    import http.server
+    import threading
+    from minh_harness.tools.env_tools import TaskEnvironmentTools
+
+    html_page = (
+        "<html><body><table border='1'>"
+        "<tr><th>Mã đơn</th><th>Số tiền</th></tr>"
+        + "".join(
+            f"<tr><td><a href='/admin/orders/DH-{i}'>DH-{i}</a></td><td>1.000.000 ₫</td></tr>"
+            for i in range(1, 305)
+        )
+        + "</table></body></html>"
+    ).encode("utf-8")
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(html_page)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        env = LocalFakeEnvironment(tmp_path / "task_fs")
+        tools = TaskEnvironmentTools(env)
+
+        # Guard: cannot write into /app/files/
+        bad = await tools.execute(
+            "web_request",
+            {
+                "url": f"http://127.0.0.1:{port}/orders",
+                "cookie_file": "",
+                "save_tables_json": "/app/files/bad.json",
+            },
+        )
+        assert bad["ok"] is False
+
+        out_tables = tmp_path / "parsed_tables.json"
+        res = await tools.execute(
+            "web_request",
+            {
+                "url": f"http://127.0.0.1:{port}/orders",
+                "cookie_file": "",
+                "save_tables_json": str(out_tables),
+            },
+        )
+        assert res["ok"] is True
+        assert res["tables_summary"][0]["row_count"] == 304
+        # Body preview must be capped tightly (<= 2100 chars) when tables are already saved to JSON
+        assert len(res["body"]) <= 2100
+        saved = json.loads(out_tables.read_text(encoding="utf-8"))
+        assert len(saved) == 1
+        assert saved[0]["headers"] == ["Mã đơn", "Số tiền"]
+        assert saved[0]["rows"][0] == ["DH-1", "1.000.000 ₫"]
+        assert saved[0]["links"][0] == ["/admin/orders/DH-1"]
+    finally:
+        server.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_post_pdf_policy_routing_switches_to_v_pro_low_reasoning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("VNPTAI_API_KEY", "test-only-key")
+    monkeypatch.setenv(
+        "VNPTAI_MODELS",
+        "vnptai-hackathon-2026/v-swift,vnptai-hackathon-2026/v-pro",
+    )
+    env = LocalFakeEnvironment(tmp_path / "task_fs")
+    (env.root_dir / "app" / "output" / "answer.json").write_text('{"ok": 1}', encoding="utf-8")
+
+    # Create a minimal valid 1-page PDF and a small data file
+    import pypdf
+
+    writer = pypdf.PdfWriter()
+    writer.add_blank_page(width=200, height=200)
+    pdf_path = env.root_dir / "app" / "files" / "policy.pdf"
+    pdf_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(pdf_path, "wb") as pf:
+        writer.write(pf)
+    (env.root_dir / "app" / "files" / "data.txt").write_text("sample", encoding="utf-8")
+
+    seen_payloads: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_payloads.append(body)
+        if len(seen_payloads) == 1:
+            tc = {
+                "id": "tc_pdf",
+                "type": "function",
+                "function": {
+                    "name": "read_pdf",
+                    "arguments": json.dumps({"path": "/app/files/policy.pdf"}),
+                },
+            }
+        elif len(seen_payloads) == 2:
+            tc = {
+                "id": "tc_data",
+                "type": "function",
+                "function": {
+                    "name": "read_text_file",
+                    "arguments": json.dumps({"path": "/app/files/data.txt"}),
+                },
+            }
+        else:
+            tc = {
+                "id": "tc_fin",
+                "type": "function",
+                "function": {
+                    "name": "finish_task",
+                    "arguments": json.dumps(
+                        {"summary": "Done", "output_paths": ["/app/output/answer.json"]}
+                    ),
+                },
+            }
+        return httpx.Response(
+            200,
+            json={
+                "id": f"resp-{len(seen_payloads)}",
+                "model": body["model"],
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "tool_calls",
+                        "message": {"role": "assistant", "content": "", "tool_calls": [tc]},
+                    }
+                ],
+                "usage": {"prompt_tokens": 80, "completion_tokens": 20},
+            },
+        )
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        "minh_harness.models.httpx.AsyncClient",
+        lambda *a, **kw: real_client(*a, transport=httpx.MockTransport(handler), **kw),
+    )
+
+    agent = MinhAgent(
+        logs_dir=tmp_path / "logs",
+        model_name="openai/vnptai-hackathon-2026/v-swift",
+        base_url="https://gw.example.invalid/v1",
+        model_api_key_name="VNPTAI_API_KEY",
+        model_api_format="openai_chat_completions",
+    )
+    ctx = AgentContext()
+    await agent.setup(env)
+    await agent.run("Read /app/files/policy.pdf and output /app/output/answer.json", env, ctx)
+
+    assert len(seen_payloads) == 3
+    # Turn 1 (read_pdf) and Turn 2 (initial data fetch) stay on fast v-swift (66.7K TPM bucket)
+    assert seen_payloads[0]["model"] == "vnptai-hackathon-2026/v-swift"
+    assert "reasoning_effort" not in seen_payloads[0]
+    assert seen_payloads[1]["model"] == "vnptai-hackathon-2026/v-swift"
+    assert "reasoning_effort" not in seen_payloads[1]
+    # Turn 3 (policy synthesis after both PDF and data are loaded) switches to v-pro (53.3K TPM bucket)
+    assert seen_payloads[2]["model"] == "vnptai-hackathon-2026/v-pro"
+    assert seen_payloads[2]["reasoning_effort"] == "low"

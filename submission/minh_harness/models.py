@@ -414,6 +414,7 @@ class GatewayModelClient:
         tool_choice: str | dict[str, Any] | None = None,
         temperature: float = 0.0,
         max_tokens: int | None = 4096,
+        reasoning_effort: str | None = None,
         deadline: float | None = None,
     ) -> ModelResponse:
         chosen_model = strip_adapter_prefix(model) if model else self.default_model
@@ -433,6 +434,12 @@ class GatewayModelClient:
             payload["tool_choice"] = tool_choice or "auto"
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
+        if (
+            reasoning_effort
+            and reasoning_effort in ("low", "medium", "xhigh")
+            and chosen_model.endswith("/v-pro")
+        ):
+            payload["reasoning_effort"] = reasoning_effort
 
         headers = {
             "Authorization": f"Bearer {self._api_key}",
