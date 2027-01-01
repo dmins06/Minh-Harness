@@ -623,10 +623,11 @@ Primary interests:
 
 ## License
 
-No explicit open-source license has been declared in this repository.
+Agentix is licensed under the [MIT License](LICENSE).
 
-Third-party dependencies remain subject to their respective licenses. Competition materials remain subject to the applicable competition terms.
+Copyright © 2026 Le Hoang Duy Minh (Diminn).
 
+Third-party dependencies and competition-provided materials remain subject to their respective licenses and applicable competition terms.
 ---
 
 **Agentix — Engineering the infrastructure behind autonomous intelligence.**
