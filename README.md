@@ -623,11 +623,9 @@ Primary interests:
 
 ## License
 
-Agentix is licensed under the [MIT License](LICENSE).
+Minh Harness is licensed under the [MIT License](LICENSE).
 
 Copyright © 2026 Le Hoang Duy Minh (Diminn).
 
 Third-party dependencies and competition-provided materials remain subject to their respective licenses and applicable competition terms.
 ---
-
-**Agentix — Engineering the infrastructure behind autonomous intelligence.**
