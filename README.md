@@ -1,4 +1,4 @@
-# Agentix
+# Minh Harness
 
 **Autonomous AI Agent Harness for Reliable Task Execution**
 
